@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/sentro)](https://pypi.org/project/sentro/)
 [![Python](https://img.shields.io/pypi/pyversions/sentro)](https://pypi.org/project/sentro/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/solvyx-dev/sentro/blob/main/LICENSE)
-
+[![PyPI Downloads](https://static.pepy.tech/personalized-badge/sentro?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/sentro)
 **Supply-chain security scanner for Python packages.** Sentro inspects packages from PyPI for malicious code, typosquatting and dependency confusion *before* they are installed — one package at a time, or every dependency declared in `requirements.txt` and `pyproject.toml`.
 
 ```console
