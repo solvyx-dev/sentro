@@ -4,4 +4,6 @@
 *.pem
 *PUBLISH
 *.md
+*dist/*
+*.pyirc
 

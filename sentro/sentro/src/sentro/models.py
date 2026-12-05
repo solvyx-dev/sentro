@@ -59,25 +59,53 @@ class ScanReport:
     trust_factor: float = 1.0
     age_days: Optional[int] = None
     download_stats: dict = field(default_factory=dict)
+    requested: Optional[str] = None  # the spec as written by the user / dependency file
 
     @property
     def risk_score(self) -> int:
-        raw = min(100, sum(f.score for f in self.findings))
-        # If every finding is WARNING or below, cap at 65 so that accumulating
-        # many low-confidence signals never auto-promotes a package to DANGER.
-        # A DANGER-severity finding (e.g. a decode-exec chain) lifts the cap.
-        has_danger_finding = any(f.severity == Severity.DANGER for f in self.findings)
-        if not has_danger_finding:
-            raw = int(raw * self.trust_factor)
-        return raw if has_danger_finding else min(raw, 65)
+        """Aggregate score in 0–100.
+
+        * Repeated occurrences of the same finding count with diminishing
+          weight (the first counts fully, each extra one a quarter), so a large
+          codebase with many identical low-risk patterns does not add up.
+        * Without any DANGER finding the score is reduced by the package's
+          trust factor and capped at 65: weak signals alone never make DANGER.
+        * A single DANGER finding lifts both the cap and the trust reduction
+          (and always makes the verdict DANGER, see risk_level).
+        """
+        groups: dict[tuple[str, str], list[int]] = {}
+        for f in self.findings:
+            key = (f.scanner, f.title.removesuffix(" (additional occurrences)"))
+            groups.setdefault(key, []).append(f.score)
+        total = 0.0
+        for scores in groups.values():
+            scores.sort(reverse=True)
+            total += scores[0] + 0.25 * sum(scores[1:])
+        raw = min(100, int(round(total)))
+        if any(f.severity == Severity.DANGER for f in self.findings):
+            return raw
+        return min(int(raw * self.trust_factor), 65)
 
     def risk_level(self, thresholds: dict) -> RiskLevel:
+        # DANGER findings are high-confidence (decode→exec, curl|sh, reverse
+        # shells, persistence...): one is enough, whatever the summed score.
+        if any(f.severity == Severity.DANGER for f in self.findings):
+            return RiskLevel.DANGER
         score = self.risk_score
         if score >= thresholds.get("danger", 70):
             return RiskLevel.DANGER
         if score >= thresholds.get("warning", 30):
             return RiskLevel.WARNING
         return RiskLevel.SAFE
+
+    @property
+    def notable_findings(self) -> list[Finding]:
+        """WARNING and DANGER findings, most severe first."""
+        order = {Severity.DANGER: 0, Severity.WARNING: 1}
+        return sorted(
+            (f for f in self.findings if f.severity != Severity.INFO),
+            key=lambda f: (order[f.severity], -f.score),
+        )
 
     @property
     def scanner_summary(self) -> dict[str, dict[str, int]]:

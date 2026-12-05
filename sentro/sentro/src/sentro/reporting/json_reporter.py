@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from typing import Sequence
 
 from .._version import __version__
 from ..models import RiskLevel, ScanReport
 
 
-def render_json_report(report: ScanReport, thresholds: dict, verbose: bool = False) -> str:
+def report_to_dict(report: ScanReport, thresholds: dict, verbose: bool = False) -> dict:
     level = report.risk_level(thresholds)
     findings = []
     for f in report.findings:
@@ -38,7 +38,8 @@ def render_json_report(report: ScanReport, thresholds: dict, verbose: bool = Fal
         "findings_count": len(report.findings),
         "findings": findings,
     }
-
+    if report.requested:
+        output["requested"] = report.requested
     if verbose:
         output["metadata"] = {
             "age_days": report.age_days,
@@ -46,5 +47,35 @@ def render_json_report(report: ScanReport, thresholds: dict, verbose: bool = Fal
             "trust_factor": report.trust_factor,
         }
         output["scanner_summary"] = report.scanner_summary
+    return output
 
-    return json.dumps(output, indent=2)
+
+def render_json_report(report: ScanReport, thresholds: dict, verbose: bool = False) -> str:
+    return json.dumps(report_to_dict(report, thresholds, verbose), indent=2)
+
+
+def render_json_batch(
+    reports: Sequence[ScanReport],
+    errors: Sequence[tuple[str, str]],
+    skipped: Sequence[tuple[str, str, str]],
+    thresholds: dict,
+    verbose: bool = False,
+    sources: Sequence[str] = (),
+) -> str:
+    """One JSON document for a batch scan (several packages / dependency files)."""
+    counts = {lvl.value.lower(): 0 for lvl in RiskLevel}
+    for r in reports:
+        counts[r.risk_level(thresholds).value.lower()] += 1
+    packages = []
+    for r in reports:
+        d = report_to_dict(r, thresholds, verbose)
+        d.pop("sentro_version", None)
+        packages.append(d)
+    return json.dumps({
+        "sentro_version": __version__,
+        "sources": list(sources),
+        "summary": {"scanned": len(reports), **counts, "failed": len(errors), "skipped": len(skipped)},
+        "packages": packages,
+        "errors": [{"package": n, "error": m} for n, m in errors],
+        "skipped": [{"entry": e, "source": s, "reason": why} for e, s, why in skipped],
+    }, indent=2)

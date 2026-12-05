@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sentro"
-version = "0.1.6"
-description = "Sentro — scan Python packages for malicious code, typosquatting & supply-chain attacks before install. Docs: sentro-docs.onrender.com"
+version = "0.2.1"
+description = "Supply-chain security scanner for Python packages: detects malicious code, typosquatting and dependency confusion before installation."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-authors = [{ name = "Solvyx.dev", email = "solvyx11@proton.me" }]
+authors = [{ name = "Solvyx.dev", email = "team@solvyx.dev" }]
 keywords = ["security", "pip", "package-manager", "malware-detection", "supply-chain"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -28,8 +28,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage         = "https://sentro-docs.onrender.com"
-Documentation    = "https://sentro-docs.onrender.com"
+Homepage         = "https://github.com/solvyx-dev/sentro"
+Documentation    = "https://github.com/solvyx-dev/sentro/tree/main/sentro/sentro#readme"
 "Source Code"    = "https://github.com/solvyx-dev/sentro"
 "Issue Tracker"  = "https://github.com/solvyx-dev/sentro/issues"
 

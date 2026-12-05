@@ -6,10 +6,16 @@ from pathlib import Path
 
 import pytest
 
+from datetime import datetime, timedelta, timezone
+
 from sentro.models import PackageFiles, Severity
 from sentro.scanners.metadata import MetadataScanner
 
 scanner = MetadataScanner()
+
+
+def _days_ago(n: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=n)).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
 
 
 def _pkg(pypi_metadata: dict, download_stats: dict | None = None) -> PackageFiles:
@@ -28,26 +34,22 @@ def test_no_metadata_no_findings():
     assert scanner.scan(pkg) == []
 
 
-def test_package_2_days_old_danger():
+def test_package_2_days_old_warning_not_danger():
+    """Being new is not malicious: metadata alone never produces DANGER."""
     metadata = {
         "info": {"author": "test", "home_page": "https://x.com", "summary": "s"},
-        "releases": {
-            "0.0.1": [{
-                "upload_time_iso_8601": "2026-04-10T12:00:00.000000Z",
-            }]
-        },
+        "releases": {"0.0.1": [{"upload_time_iso_8601": _days_ago(2)}]},
     }
     findings = scanner.scan(_pkg(metadata))
-    assert any(f.severity == Severity.DANGER for f in findings)
+    assert any(f.severity == Severity.WARNING and "day" in f.title for f in findings)
+    assert not any(f.severity == Severity.DANGER for f in findings)
 
 
 def test_package_15_days_old_warning():
     metadata = {
         "info": {"author": "test", "home_page": "https://x.com", "summary": "s"},
         "releases": {
-            "0.0.1": [{
-                "upload_time_iso_8601": "2026-03-28T12:00:00.000000Z",
-            }]
+            "0.0.1": [{"upload_time_iso_8601": _days_ago(15)}]
         },
     }
     findings = scanner.scan(_pkg(metadata))
@@ -95,12 +97,20 @@ def test_high_downloads_no_finding():
 def test_single_release_warning():
     metadata = {
         "info": {"author": "test", "home_page": "https://x.com", "summary": "s"},
-        "releases": {
-            "0.0.1": [{"upload_time_iso_8601": "2020-01-01T00:00:00.000000Z"}],
-        },
+        "releases": {"0.0.1": [{"upload_time_iso_8601": _days_ago(40)}]},
     }
     findings = scanner.scan(_pkg(metadata))
-    assert any("one release" in f.title.lower() or "single" in f.title.lower() for f in findings)
+    assert any("one release" in f.title.lower() for f in findings)
+
+
+def test_single_release_of_old_package_not_flagged():
+    """A small utility released once years ago is not suspicious."""
+    metadata = {
+        "info": {"author": "test", "home_page": "https://x.com", "summary": "s"},
+        "releases": {"0.0.1": [{"upload_time_iso_8601": "2020-01-01T00:00:00.000000Z"}]},
+    }
+    findings = scanner.scan(_pkg(metadata))
+    assert not any("one release" in f.title.lower() for f in findings)
 
 
 def test_missing_all_metadata_warning():

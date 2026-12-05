@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import ast
-from pathlib import Path
+import re
 
 from ..models import Finding, PackageFiles, Severity
+from ._common import (
+    parse_source,
+    CmdRisk,
+    Payload,
+    classify_payload,
+    command_risk,
+    contains,
+    find_tainted_names,
+    has_nosec,
+    is_network_call,
+    literal_text,
+)
 from .base import BaseScanner
 
-_DANGEROUS_CALLS = frozenset({"system", "popen", "run", "call", "Popen", "check_output"})
+_DANGEROUS_CALLS = frozenset({"system", "popen", "run", "call", "Popen", "check_output", "check_call", "getoutput"})
 _DANGEROUS_MODULES = frozenset({"os", "subprocess", "commands"})
 
 
@@ -22,14 +34,17 @@ class SetupHooksScanner(BaseScanner):
 
         try:
             source = package.setup_py.read_text(encoding="utf-8", errors="replace")
-            tree = ast.parse(source, filename="setup.py")
-        except (OSError, SyntaxError):
+            tree = parse_source(source, "setup.py")
+        except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
             return [Finding(
                 scanner=self.name,
                 severity=Severity.WARNING,
                 title="setup.py cannot be parsed",
-                detail="setup.py contains a syntax error, which may be intentional to prevent analysis.",
-                score=20,
+                detail=(
+                    "setup.py is not valid Python for this interpreter. Old Python 2 packages do "
+                    "this, but it can also be used to block analysis of install-time code."
+                ),
+                score=15,
                 file_path="setup.py",
             )]
 
@@ -40,32 +55,70 @@ class SetupHooksScanner(BaseScanner):
         return findings
 
     def _check_toplevel_dangerous_calls(self, tree: ast.AST, source: str) -> list[Finding]:
-        """Flag dangerous calls that are NOT inside any function/class (run at install time)."""
+        """Classify calls that run at module scope, i.e. on every ``pip install``.
+
+        Legitimate setup.py files routinely do ``exec(open("pkg/version.py").read())``
+        or ``subprocess.check_output(["git", "describe"])``; those are not reported.
+        """
         findings: list[Finding] = []
+        lines = source.splitlines()
+        tainted = find_tainted_names(tree)
         visitor = _ToplevelCallVisitor()
         visitor.visit(tree)
         for node in visitor.dangerous_calls:
-            if _has_nosec(source, node.lineno):
+            if has_nosec(lines, node.lineno):
                 continue
-            severity = Severity.DANGER
-            score = 50
+            func = node.func
+            arg = node.args[0] if node.args else None
+            if isinstance(func, ast.Name):  # exec / eval
+                payload = classify_payload(arg, tainted) if arg is not None else Payload.OPAQUE
+                if payload in (Payload.DECODED, Payload.REMOTE):
+                    sev, score, why = Severity.DANGER, 70, (
+                        "setup.py executes decoded or downloaded code at install time."
+                    )
+                elif payload == Payload.SUSPICIOUS_LITERAL:
+                    sev, score, why = Severity.DANGER, 50, (
+                        "setup.py executes a hidden snippet that touches the OS or network at install time."
+                    )
+                elif payload == Payload.OPAQUE:
+                    sev, score, why = Severity.WARNING, 20, (
+                        "setup.py executes a computed value at install time. Review where it comes from."
+                    )
+                else:
+                    continue  # literal / local version file: standard practice
+            else:  # os.system / subprocess.*
+                text = literal_text(arg)
+                risk = command_risk(text)
+                if risk != CmdRisk.NONE:
+                    sev, score, why = Severity.DANGER, 60, (
+                        "setup.py runs a network, reconnaissance or download-and-execute command "
+                        "at install time. Legitimate packages do not need this."
+                    )
+                elif text is not None and _ROUTINE_CMD_RE.match(text):
+                    continue
+                else:
+                    sev, score, why = Severity.WARNING, 20, (
+                        "setup.py runs a shell command at install time. This is sometimes used by "
+                        "build scripts; review the command."
+                    )
             findings.append(Finding(
                 scanner=self.name,
-                severity=severity,
+                severity=sev,
                 title="Dangerous module-level call in setup.py",
-                detail=(
-                    "This call executes at package install time (when pip runs setup.py). "
-                    "Legitimate setup.py files do not need to run shell commands at the top level."
-                ),
+                detail=why,
                 score=score,
                 file_path="setup.py",
                 line_number=node.lineno,
+                code_snippet=lines[node.lineno - 1].strip()[:200] if node.lineno <= len(lines) else None,
             ))
         return findings
 
     def _check_cmdclass_override(self, tree: ast.AST, source: str) -> list[Finding]:
-        """Flag setup(cmdclass={...}) — legitimate but worth noting."""
+        """Note setup(cmdclass={...}). Extremely common (build_ext, custom builds),
+        so it is informational only — dangerous code inside the command classes
+        is caught by the malicious_code scanner."""
         findings: list[Finding] = []
+        lines = source.splitlines()
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -76,52 +129,77 @@ class SetupHooksScanner(BaseScanner):
             if not is_setup:
                 continue
             for kw in node.keywords:
-                if kw.arg == "cmdclass":
-                    if _has_nosec(source, node.lineno):
-                        continue
+                if kw.arg == "cmdclass" and not has_nosec(lines, node.lineno):
                     findings.append(Finding(
                         scanner=self.name,
-                        severity=Severity.WARNING,
-                        title="setup.py overrides install command (cmdclass)",
+                        severity=Severity.INFO,
+                        title="setup.py overrides setup commands (cmdclass)",
                         detail=(
-                            "cmdclass overrides allow custom code to run during pip install. "
-                            "This is legitimate for some packages but is also a common malware technique."
+                            "cmdclass lets custom code run during pip install. Common for C "
+                            "extensions and custom builds."
                         ),
-                        score=20,
+                        score=0,
                         file_path="setup.py",
                         line_number=node.lineno,
                     ))
         return findings
 
     def _check_dynamic_install_requires(self, tree: ast.AST, source: str) -> list[Finding]:
-        """Flag install_requires computed by subprocess or open()."""
+        """Flag install_requires computed by running commands or fetching URLs.
+
+        Reading requirements.txt is standard practice and is not reported.
+        """
         findings: list[Finding] = []
+        lines = source.splitlines()
+        assigned: dict[str, ast.AST] = {}
         for node in ast.walk(tree):
-            if not isinstance(node, ast.keyword):
-                continue
-            if node.arg != "install_requires":
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        assigned[t.id] = node.value
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.keyword) or node.arg != "install_requires":
                 continue
             val = node.value
             line_no = getattr(val, "lineno", None)
-            if _has_nosec(source, line_no):
+            if has_nosec(lines, line_no) or isinstance(val, (ast.List, ast.Tuple)):
                 continue
-            # If it's a plain list literal, that's fine
-            if isinstance(val, ast.List):
+            exprs = [val] + [assigned[n.id] for n in ast.walk(val) if isinstance(n, ast.Name) and n.id in assigned]
+            if not any(contains(e, _is_command_or_network_call) for e in exprs):
                 continue
-            # Anything else (function call, name, etc.) is suspicious
             findings.append(Finding(
                 scanner=self.name,
                 severity=Severity.WARNING,
                 title="install_requires is computed dynamically",
                 detail=(
-                    "install_requires should be a static list. "
-                    "Dynamic computation can hide malicious dependency injection."
+                    "install_requires is built by running a command or fetching a URL at install "
+                    "time, which can hide injected dependencies."
                 ),
                 score=25,
                 file_path="setup.py",
                 line_number=line_no,
             ))
         return findings
+
+
+_ROUTINE_CMD_RE = re.compile(r"^\s*(git|hg|svn|make|cmake|pkg-config|[\w.\-]+\s+--version)\b", re.IGNORECASE)
+
+
+def _is_command_or_network_call(node: ast.AST) -> bool:
+    if is_network_call(node):
+        return True
+    return isinstance(node, ast.Call) and _is_shell_call(node)
+
+
+def _is_shell_call(node: ast.Call) -> bool:
+    func = node.func
+    return (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id in _DANGEROUS_MODULES
+        and func.attr in _DANGEROUS_CALLS
+    )
 
 
 class _ToplevelCallVisitor(ast.NodeVisitor):
@@ -163,13 +241,3 @@ def _is_dangerous_call(node: ast.Call) -> bool:
     if isinstance(func, ast.Name) and func.id in {"exec", "eval"}:
         return True
     return False
-
-
-def _has_nosec(source: str, line_number: int | None) -> bool:
-    """Return True if the line contains a # nosec comment."""
-    if line_number is None:
-        return False
-    lines = source.splitlines()
-    if not (1 <= line_number <= len(lines)):
-        return False
-    return "# nosec" in lines[line_number - 1]

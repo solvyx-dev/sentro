@@ -40,13 +40,36 @@ def test_exec_zlib_decompress_chain(tmp_path):
     assert any(f.severity == Severity.DANGER for f in findings)
 
 
+def _random_b64(n_bytes: int = 600) -> str:
+    import base64
+    import random
+    rnd = random.Random(1)
+    return base64.b64encode(bytes(rnd.randrange(256) for _ in range(n_bytes))).decode()
+
+
 def test_large_base64_constant(tmp_path):
-    # A 600-char base64 string
-    b64 = "A" * 596 + "AA=="
-    code = f'payload = "{b64}"\n'
+    """A base64 blob in a file that can also execute code is a WARNING."""
+    code = f'payload = "{_random_b64()}"\nexec(compile(payload, "x", "exec"))\n'
     pkg = _make_pkg(tmp_path, code)
     findings = scanner.scan(pkg)
-    assert any("base64" in f.title.lower() or "encoded" in f.title.lower() for f in findings)
+    assert any(f.severity == Severity.WARNING and "base64" in f.title.lower() for f in findings)
+
+
+def test_large_base64_constant_without_exec_is_info(tmp_path):
+    """Embedded data (icons, certificates, wheels) without any exec is not scored."""
+    code = f'payload = "{_random_b64()}"\n'
+    pkg = _make_pkg(tmp_path, code)
+    findings = scanner.scan(pkg)
+    b64 = [f for f in findings if "base64" in f.title.lower()]
+    assert b64 and all(f.severity == Severity.INFO and f.score == 0 for f in b64)
+
+
+def test_prose_is_not_base64(tmp_path):
+    """Long text constants such as lorem ipsum (jinja2) must not look like base64."""
+    words = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do " * 20
+    code = f'LOREM_IPSUM_WORDS = """{words}"""\nexec("x=1")\n'
+    pkg = _make_pkg(tmp_path, code)
+    assert not any("base64" in f.title.lower() for f in scanner.scan(pkg))
 
 
 def test_high_entropy_string(tmp_path):

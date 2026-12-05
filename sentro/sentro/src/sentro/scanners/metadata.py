@@ -1,133 +1,100 @@
-"""Scanner: analyze PyPI metadata for risk signals."""
+"""Scanner: analyze PyPI metadata for risk signals.
+
+Metadata signals describe *how much the community has seen* a package, not
+whether it is malicious, so they never produce DANGER on their own: a brand-new
+package with one release is normal for a new project. They add up to WARNING,
+and they boost the typosquatting scanner when combined with a lookalike name.
+"""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
 from ..models import Finding, PackageFiles, Severity
+from ..reputation import compute_reputation
 from .base import BaseScanner
 
-_NEW_PACKAGE_DANGER_DAYS = 7
-_NEW_PACKAGE_WARNING_DAYS = 30
+_NEW_PACKAGE_DAYS = 7
+_YOUNG_PACKAGE_DAYS = 30
 _LOW_DOWNLOAD_THRESHOLD = 100  # last month
 
 
 class MetadataScanner(BaseScanner):
     name = "metadata"
-    description = "Checks package age, download count, and completeness of metadata"
+    description = "Checks package age, release history, download count and metadata completeness"
 
     def scan(self, package: PackageFiles) -> list[Finding]:
         if not package.pypi_metadata:
             return []
+        rep = compute_reputation(package.pypi_metadata, package.download_stats)
+        info = package.pypi_metadata.get("info", {}) or {}
 
         findings: list[Finding] = []
-        info = package.pypi_metadata.get("info", {})
-        releases = package.pypi_metadata.get("releases", {})
+        if rep.age_days is not None:
+            if rep.age_days < _NEW_PACKAGE_DAYS:
+                findings.append(Finding(
+                    scanner=self.name,
+                    severity=Severity.WARNING,
+                    title=f"Package is only {rep.age_days} day(s) old",
+                    detail=(
+                        f"First published {rep.age_days} day(s) ago. Very new packages have not "
+                        "been vetted by the community yet; double-check the name and the author."
+                    ),
+                    score=25,
+                ))
+            elif rep.age_days < _YOUNG_PACKAGE_DAYS:
+                findings.append(Finding(
+                    scanner=self.name,
+                    severity=Severity.WARNING,
+                    title=f"Package is only {rep.age_days} days old",
+                    detail=f"First published {rep.age_days} days ago. New packages have limited community vetting.",
+                    score=15,
+                ))
 
-        findings.extend(self._check_package_age(package.pypi_metadata))
-        findings.extend(self._check_download_count(package.download_stats))
-        findings.extend(self._check_single_release(releases))
-        findings.extend(self._check_missing_metadata(info))
-        return findings
-
-    def _check_package_age(self, pypi_data: dict) -> list[Finding]:
-        """Check age based on oldest release upload time."""
-        releases = pypi_data.get("releases", {})
-        upload_times: list[datetime] = []
-        for version_files in releases.values():
-            for file_info in version_files:
-                upload_time_str = file_info.get("upload_time_iso_8601") or file_info.get("upload_time")
-                if upload_time_str:
-                    try:
-                        # Handle both ISO 8601 with Z and without
-                        ts = upload_time_str.replace("Z", "+00:00")
-                        dt = datetime.fromisoformat(ts)
-                        if dt.tzinfo is None:
-                            dt = dt.replace(tzinfo=timezone.utc)
-                        upload_times.append(dt)
-                    except ValueError:
-                        pass
-
-        if not upload_times:
-            return []
-
-        oldest = min(upload_times)
-        now = datetime.now(tz=timezone.utc)
-        age_days = (now - oldest).days
-
-        if age_days < _NEW_PACKAGE_DANGER_DAYS:
-            return [Finding(
+        dl = rep.downloads_last_month
+        if dl is not None and dl < _LOW_DOWNLOAD_THRESHOLD:
+            findings.append(Finding(
                 scanner=self.name,
-                severity=Severity.DANGER,
-                title=f"Package is only {age_days} day(s) old",
+                severity=Severity.WARNING if rep.is_new else Severity.INFO,
+                title=f"Very low download count: {dl:,} downloads last month",
                 detail=(
-                    f"This package was first published {age_days} day(s) ago. "
-                    "Very new packages have not been vetted by the community and "
-                    "are frequently used in typosquatting campaigns."
+                    f"Only {dl:,} downloads in the last month, so few people have used or "
+                    "reviewed this package."
                 ),
-                score=40,
-            )]
-        elif age_days < _NEW_PACKAGE_WARNING_DAYS:
-            return [Finding(
-                scanner=self.name,
-                severity=Severity.WARNING,
-                title=f"Package is only {age_days} days old",
-                detail=(
-                    f"This package was first published {age_days} days ago. "
-                    "New packages have limited community vetting."
-                ),
-                score=20,
-            )]
-        return []
+                score=10 if rep.is_new else 0,
+            ))
 
-    def _check_download_count(self, stats: dict) -> list[Finding]:
-        if not stats:
-            return []
-        last_month = stats.get("last_month", 0)
-        if last_month is None:
-            return []
-        if last_month < _LOW_DOWNLOAD_THRESHOLD:
-            return [Finding(
-                scanner=self.name,
-                severity=Severity.WARNING,
-                title=f"Very low download count: {last_month:,} downloads last month",
-                detail=(
-                    f"This package has only {last_month:,} downloads in the last month. "
-                    "Low-traffic packages haven't been reviewed by many users and may carry higher risk."
-                ),
-                score=15,
-            )]
-        return []
-
-    def _check_single_release(self, releases: dict) -> list[Finding]:
-        if len(releases) <= 1:
-            return [Finding(
+        # One release is only meaningful for young packages: plenty of small,
+        # finished utilities have had a single release for years.
+        if rep.release_count <= 1 and package.pypi_metadata.get("releases") and (rep.age_days or 0) < 180:
+            findings.append(Finding(
                 scanner=self.name,
                 severity=Severity.WARNING,
                 title="Package has only one release",
                 detail=(
-                    "This package has never had more than one release. "
-                    "Malicious packages are often created, used in an attack, and never updated."
+                    "Only one version has ever been published. Malicious packages are often "
+                    "uploaded once, used in an attack, and never updated."
                 ),
-                score=15,
-            )]
-        return []
+                score=10,
+            ))
 
-    def _check_missing_metadata(self, info: dict) -> list[Finding]:
-        has_author = bool(info.get("author") or info.get("author_email"))
-        has_home = bool(info.get("home_page") or info.get("project_url") or info.get("project_urls"))
-        has_summary = bool(info.get("summary"))
-
-        if not has_author and not has_home and not has_summary:
-            return [Finding(
+        if not _has_identity(info):
+            findings.append(Finding(
                 scanner=self.name,
                 severity=Severity.WARNING,
                 title="Package has no author, homepage, or description",
                 detail=(
-                    "This package has no author information, homepage, or description. "
-                    "Legitimate packages almost always have at least some metadata. "
-                    "Missing metadata is common in hastily created malicious packages."
+                    "No author, maintainer, project URL or description. Legitimate packages "
+                    "almost always have some of these; hastily created malicious ones often don't."
                 ),
                 score=15,
-            )]
-        return []
+            ))
+        return findings
+
+
+def _has_identity(info: dict) -> bool:
+    return any(
+        info.get(k)
+        for k in (
+            "author", "author_email", "maintainer", "maintainer_email",
+            "home_page", "project_url", "project_urls", "summary",
+        )
+    )

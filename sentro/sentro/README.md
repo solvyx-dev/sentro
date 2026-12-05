@@ -1,389 +1,426 @@
-# sentro
+# Sentro
 
 [![PyPI](https://img.shields.io/pypi/v/sentro)](https://pypi.org/project/sentro/)
 [![Python](https://img.shields.io/pypi/pyversions/sentro)](https://pypi.org/project/sentro/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Docs](https://img.shields.io/badge/docs-sentro--docs.onrender.com-informational)](https://sentro-docs.onrender.com)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/solvyx-dev/sentro/blob/main/LICENSE)
 
-**Scan Python packages for malicious code, typosquatting, and supply-chain attacks — before they ever install.**
+**Supply-chain security scanner for Python packages.** Sentro inspects packages from PyPI for malicious code, typosquatting and dependency confusion *before* they are installed — one package at a time, or every dependency declared in `requirements.txt` and `pyproject.toml`.
 
-Built by [Solvyx.dev](https://solvyx.dev)
+```console
+$ sentro analyze requirements.txt
+Dependencies from: requirements.txt
+  ✓ requests 2.31.0  SAFE (score 0)
+  ✓ Django 4.2.30  SAFE (score 2)
+  ✓ numpy 1.26.4  SAFE (score 1)
+╭───────────── sentro scan ─────────────╮
+│   Package : reqeusts unknown          │
+│   PyPI    : NOT FOUND                 │
+│   Risk    : DANGER  (score 95/100)    │
+╰───────────────────────────────────────╯
+  Severity   Scanner                Finding
+  DANGER     dependency_confusion   Package not found on PyPI
+  WARNING    typosquatting          Package name resembles popular package(s): requests
 
-```bash
-sentro install requests
-```
-
-```
-╭──────────────────────── sentro scan ─────────────────────────╮
-│   Package : requests 2.31.0                                     │
-│   PyPI    : verified                                            │
-│   Risk    : SAFE  (score 0/100)                                 │
-╰─────────────────────────────────────────────────────────────────╯
-  No issues found.
+  4 scanned · 3 safe · 0 warning · 1 danger · 1 not scanned
 ```
 
 ---
 
-## What it detects
+## Contents
 
-- **Malicious code** — `eval()` / `exec()` at module level, `os.system()`, socket connections to hardcoded IPs
-- **Install hooks** — dangerous calls in `setup.py` that run unconditionally at install time
-- **Obfuscation** — `exec(base64.b64decode(...))` chains, high-entropy strings, `marshal.loads` payloads
-- **Typosquatting** — names similar to popular packages (`reqeusts`, `numpy-dev`), Unicode homoglyphs
-- **Dependency confusion** — package names that shadow Python stdlib modules
-- **Metadata signals** — very new packages, suspiciously low download counts, missing author info
-
-Each finding contributes to a **risk score (0–100)**. The overall verdict is `SAFE`, `WARNING`, or `DANGER`.
+- [How it works](#how-it-works)
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [Commands](#commands)
+- [Understanding the results](#understanding-the-results)
+- [Detection reference](#detection-reference)
+- [Configuration](#configuration)
+- [CI integration](#ci-integration)
+- [Handling false positives](#handling-false-positives)
+- [Limitations](#limitations)
+- [Changelog](#changelog)
+- [License](#license)
 
 ---
 
-## Install
+## How it works
+
+For each package, Sentro:
+
+1. **Resolves the version** that would actually be installed (`django>=4.2,<5` → the newest matching release).
+2. **Downloads the distribution from PyPI** into a temporary directory and verifies its SHA-256 checksum. Nothing is installed or executed.
+3. **Statically analyses the source code** (Python AST) and the PyPI metadata with six scanners.
+4. **Produces a verdict** — `SAFE`, `WARNING` or `DANGER` — with the findings that explain it.
+
+Severity depends on **context**, not on the mere presence of a function call. Sentro asks *what* is executed (a literal, a local file, decoded data, downloaded code) and *when* (on import or install, or only inside a function). This is what keeps widely used libraries free of false alarms while real attack patterns are reported as `DANGER`.
+
+---
+
+## Installation
 
 ```bash
-pip install sentro
+pip install sentro        # or: uv tool install sentro / pipx install sentro
 ```
 
-Requires Python 3.11+.
+Requires Python 3.11 or later. Sentro only needs network access to `pypi.org`, `files.pythonhosted.org` and `pypistats.org`.
 
 ---
 
 ## Quick start
 
 ```bash
-# Scan and install
+# Analyse a package without installing it
+sentro analyze requests
+
+# Analyse every dependency of the project in the current directory
+# (pyproject.toml and requirements*.txt are detected automatically)
+sentro analyze
+
+# Analyse a specific dependency file
+sentro analyze requirements.txt
+sentro analyze -f pyproject.toml --main-only
+
+# Analyse, then install with your package manager if nothing dangerous is found
 sentro install requests
-
-# Scan only — don't install
-sentro install requests --no-install
-
-# Block install if anything scores DANGER (for CI pipelines)
-sentro install requests --strict
+sentro install -r requirements.txt
 ```
 
 ---
 
-> **Full documentation** — configuration reference, all CLI flags, CI integration guide, installer detection, and more:
->
-> ### [sentro-docs.onrender.com](https://sentro-docs.onrender.com)
+## Commands
+
+| Command | Purpose |
+|---------|---------|
+| `sentro analyze` | Scan packages or dependency files. **Never installs anything.** |
+| `sentro install` | Scan, then install with the detected package manager. |
+| `sentro detect-installer` | Show which package manager `install` would use. |
+
+### `sentro analyze [PACKAGE | FILE]...`
+
+Accepts any mix of package specifiers and file paths. With no arguments it scans `pyproject.toml` and `requirements*.txt` in the current directory.
+
+| Input | What is scanned |
+|-------|-----------------|
+| `requests` | The latest release |
+| `requests==2.31.0` | Exactly that version |
+| `"django>=4.2,<5"` | The newest release matching the range (pre-releases only if nothing else matches, like pip) |
+| `requirements.txt` | Every requirement in the file, following nested `-r` includes |
+| `pyproject.toml` | Runtime dependencies, optional extras, dependency groups, dev and build dependencies |
+
+**Options**
+
+| Option | Description |
+|--------|-------------|
+| `-r, --requirements FILE` | Requirements file to scan. Repeatable. |
+| `-f, --file FILE` | `pyproject.toml` or requirements file to scan. Repeatable. |
+| `--main-only` | For `pyproject.toml`, scan runtime dependencies only. |
+| `--strict` | Also exit with code `1` when a package is `WARNING`. |
+| `-j, --jobs N` | Number of packages scanned in parallel (default `4`). |
+| `-v, --verbose` | Show all findings, including informational ones, plus package age, downloads and trust factor. |
+| `--output-format text\|json` | Output format (default `text`). |
+| `--config FILE` | Load settings from a TOML file. |
+
+**Exit codes**
+
+| Code | Meaning |
+|------|---------|
+| `0` | No package scored `DANGER` (nor `WARNING` with `--strict`). |
+| `1` | At least one package scored `DANGER` (or `WARNING` with `--strict`). |
+| `2` | Invalid input, or a package could not be scanned (for example, PyPI unreachable). |
+
+**Supported dependency formats**
+
+- **requirements files** — version specifiers, extras, environment markers, `--hash` options, line continuations, nested `-r` files. Index options (`--index-url`, `--extra-index-url`, `--find-links`, `--trusted-host`) are recognised and passed on by `sentro install`.
+- **pyproject.toml** — `[project].dependencies`, `[project.optional-dependencies]`, `[dependency-groups]` (PEP 735, including `include-group`), `[build-system].requires`, Poetry (`[tool.poetry.dependencies]`, `dev-dependencies` and groups; `^` and `~` constraints are translated), PDM and uv dev dependencies.
+
+Entries that do not come from PyPI — editable installs (`-e`), VCS URLs (`git+https://…`), direct URLs and local paths — cannot be downloaded from PyPI. They are listed in the report as *not scanned*.
+
+### `sentro install [PACKAGE]...`
+
+Runs the same analysis as `analyze`, then hands the packages to your package manager.
+
+- If a package scores **`DANGER`**, Sentro asks for confirmation before installing. In a non-interactive shell (CI, scripts) the installation is **blocked** unless `--yes` is given.
+- With pip and uv, `-r requirements.txt` is passed to the installer unchanged, so hashes, index options and editable or URL entries keep working.
+- `-f pyproject.toml` installs the runtime dependencies declared in the file.
+- Any option Sentro does not recognise (`--upgrade`, `--index-url URL`, …) is forwarded to the installer.
+
+| Option | Description |
+|--------|-------------|
+| `-r, --requirements FILE` | Scan and install a requirements file. |
+| `-f, --file FILE` | Scan and install the runtime dependencies of a `pyproject.toml`. |
+| `-y, --yes` | Install without asking, even if a package scores `DANGER`. |
+| `--strict` | Never prompt; block the installation if any package is `WARNING` or `DANGER`, or could not be scanned. |
+| `--skip-scan` | Run the installer without scanning. |
+| `--installer NAME` | `pip`, `uv`, `conda`, `mamba`, `poetry`, `pipenv`, `pdm` or `auto` (default). |
+| `-j`, `-v`, `--output-format`, `--config` | Same as for `analyze`. |
+
+When `--installer auto` is used, Sentro picks `uv` if it manages the current environment, then conda/mamba, Poetry, Pipenv or PDM when the project uses them, and pip otherwise. Run `sentro detect-installer` to check the choice.
 
 ---
 
-## License
+## Understanding the results
 
-MIT — built and maintained by [Solvyx.dev](https://solvyx.dev)
-# Sentro Documentation
+### Verdicts
 
-> **Scan Python packages for malicious code, typosquatting, and supply-chain attacks — before they ever install.**
+| Verdict | Meaning | Recommended action |
+|---------|---------|--------------------|
+| `SAFE` | No significant risk signal. | None. |
+| `WARNING` | Signals worth a look — e.g. a very new package, a shell command run at import time. | Review the findings before relying on the package. |
+| `DANGER` | A high-confidence attack pattern, or a package that does not exist on PyPI. | Do not install until the finding has been investigated. |
 
-Sentro acts as a security-aware wrapper around `pip`, `uv`, `poetry`, and other Python package managers. It downloads the package from PyPI, statically analyzes the source code, and gives you a risk verdict (**SAFE**, **WARNING**, or **DANGER**) — all before a single byte of malicious code touches your environment.
+### Risk score
 
----
+Every finding carries a score, and the package score (0–100) is computed as follows:
 
-## Table of Contents
+- **Any `DANGER` finding makes the verdict `DANGER`**, whatever the total score.
+- Repeated occurrences of the same finding count with decreasing weight (the first in full, each further one at 25%), so large codebases are not penalised for their size.
+- Without a `DANGER` finding, the total is multiplied by the package's **trust factor** and capped at 65: weak signals can add up to `WARNING`, never to `DANGER`.
+- The total becomes `WARNING` from `thresholds.warning` (default `30`).
 
-1. [Install](#install)
-2. [Quick Start](#quick-start)
-3. [CLI Reference](#cli-reference)
-4. [Configuration](#configuration)
-5. [What Sentro Detects](#what-sentro-detects)
-6. [Reputation-Aware Scoring](#reputation-aware-scoring)
-7. [Output Formats](#output-formats)
-8. [CI Integration](#ci-integration)
-9. [Troubleshooting False Positives](#troubleshooting-false-positives)
+### Trust factor
 
----
+Established packages receive a reduction on non-`DANGER` findings:
 
-## Install
+| Downloads in the last month | Package age | Factor |
+|-----------------------------|-------------|--------|
+| more than 50,000 | more than 1 year | 0.25 |
+| more than 10,000 | more than 90 days | 0.5 |
+| more than 1,000 | more than 30 days | 0.75 |
+| otherwise | | 1.0 |
 
-```bash
-pip install sentro
+If download statistics are unavailable, the release history is used instead (more than 3 years and 30 releases → 0.25; 2 years and 15 releases → 0.5; 1 year and 5 releases → 0.75).
+
+The trust factor **never hides a `DANGER` finding**: a compromised release of a popular package is still reported as `DANGER`.
+
+### Output
+
+In text mode, when several packages are scanned, safe packages take one line each, packages with findings get a detailed report, and a summary lists the packages that need attention and any entry that could not be scanned. Informational findings are only shown with `--verbose`.
+
+With `--output-format json`, a single package produces one report object. A dependency file or several packages produce a single JSON document:
+
+```json
+{
+  "sentro_version": "0.2.0",
+  "sources": ["requirements.txt"],
+  "summary": {"scanned": 12, "safe": 11, "warning": 1, "danger": 0, "failed": 0, "skipped": 1},
+  "packages": [
+    {"package": "requests", "version": "2.31.0", "pypi_verified": true,
+     "risk_level": "SAFE", "risk_score": 0, "findings_count": 0, "findings": []}
+  ],
+  "errors": [],
+  "skipped": [{"entry": "./local", "source": "requirements.txt:4", "reason": "editable install (local/VCS code is not on PyPI)"}]
+}
 ```
 
-Requires **Python 3.11+**.
+Each finding contains `scanner`, `severity`, `title`, `detail`, `score` and, when available, `file_path`, `line_number` and `code_snippet`. With `--verbose`, each package also includes `metadata` (age, download statistics, trust factor) and `scanner_summary`.
 
 ---
 
-## Quick Start
+## Detection reference
 
-```bash
-# Scan and install
-sentro install requests
+### Malicious code — `malicious_code`
 
-# Scan only — do not install
-sentro install requests --no-install
+| Pattern | Severity |
+|---------|----------|
+| `exec` / `eval` / `compile` of decoded data (`base64`, `zlib`, `marshal`, …), including two-step forms such as `code = b64decode(x); exec(code)` | `DANGER` |
+| `exec` / `eval` of downloaded content (`requests.get(url).text`, `urlopen(url).read()`) | `DANGER` |
+| Shell command that downloads and runs code, opens a reverse shell or uses encoded PowerShell (`curl … \| sh`, `/dev/tcp/`, `nc -e`, `powershell -enc`, `certutil`, `mshta`) | `DANGER` |
+| Network, reconnaissance or persistence command (`curl`, `whoami`, `crontab`, `chmod +x`) run on import or install | `DANGER` — `WARNING` inside a function |
+| Hidden code that touches the OS or network, e.g. `exec("import os; os.system(…)")`, run on import | `DANGER` — `WARNING` inside a function |
+| Raw socket connection to a hardcoded public IP on import | `DANGER` — `WARNING` inside a function |
+| Request to an exfiltration or staging service (Pastebin, Discord webhooks, Telegram bots, ngrok, transfer.sh, webhook.site, …) on import | `DANGER` — `WARNING` inside a function |
+| Writing to shell profiles, SSH keys, cron, systemd units, startup folders or credential files on import | `DANGER` — `WARNING` inside a function |
+| `pip install` run programmatically on import or install | `DANGER` — `WARNING` inside a function |
+| `getattr(__builtins__, "eval")` and similar evasion | `DANGER` |
+| `importlib.import_module()` of a decoded name | `DANGER` |
+| `exec` / `eval` of a computed value on import; any other shell command on import | `WARNING` |
+| HTTP request to a hardcoded public IP address | `WARNING` |
+| `exec` of a literal or of a local file, `eval` inside functions, `shell=True` inside functions, `ctypes`, `importlib.import_module(variable)` | `INFO` (no score) |
 
-# Block installation if DANGER is detected (great for CI)
-sentro install requests --strict
+Files that cannot be parsed (Python 2 code, templates, syntax newer than the running interpreter) are not considered suspicious; only high-confidence patterns are searched for in them. In test suites only decode/download-and-execute chains and high-risk shell commands are reported.
 
-# Detailed output with per-scanner summaries and metadata
-sentro install requests --verbose
-```
+### Obfuscation — `obfuscation`
 
----
+| Pattern | Severity |
+|---------|----------|
+| Decode-and-execute chains (`exec(base64.b64decode(…))`, `marshal.loads`) | `DANGER` |
+| Large base64 or hex constant in a file that can execute code | `WARNING` |
+| Large base64 or hex constant elsewhere (icons, certificates, embedded data) | `INFO` |
+| High-entropy strings, when the same file already has other suspicious findings | `WARNING` |
 
-## CLI Reference
+### Install hooks — `setup_hooks`
 
-### `sentro install <packages...>`
+`setup.py` runs on every installation from a source distribution, so it is analysed separately.
 
-The main command. Scans each package, prints a report, then forwards to the detected package manager (pip by default, or uv/poetry/etc. when available).
+| Pattern | Severity |
+|---------|----------|
+| Network, download or reconnaissance command at module level | `DANGER` |
+| Execution of decoded or downloaded code | `DANGER` |
+| Other shell command, or `exec` of a computed value, at module level | `WARNING` |
+| `install_requires` computed by running a command or fetching a URL | `WARNING` |
+| `cmdclass` overrides | `INFO` — dangerous code inside them is still reported |
 
-| Flag | Env Var | Description |
-|------|---------|-------------|
-| `--strict` | `SENTRO_STRICT=1` | Exit with error and **block installation** if any package scores `DANGER`. |
-| `--no-install` | — | Scan only; do not invoke the installer. |
-| `--skip-scan` | — | Skip scanning entirely and pass straight to the installer. |
-| `-v, --verbose` | `SENTRO_VERBOSE=1` | Show **detailed findings**, per-scanner summaries, package age, download counts, and progress messages. |
-| `--output-format {text,json}` | `SENTRO_OUTPUT_FORMAT` | Change report format. JSON supports verbose metadata. |
-| `--installer {pip,uv,conda,mamba,poetry,pipenv,pdm,auto}` | `SENTRO_INSTALLER` | Force a specific installer. Default is `auto`. |
-| `-r requirements.txt` | — | Scan all packages listed in a requirements file. |
-| `--config path.toml` | — | Load an explicit TOML config file. |
+Standard practices — `exec(open("pkg/version.py").read())`, `git describe`, reading `install_requires` from `requirements.txt` — are not reported.
 
-All unknown flags (e.g. `--index-url`, `--constraint`) are forwarded transparently to the underlying installer.
+### Typosquatting — `typosquatting`
 
-### `sentro detect-installer`
+| Pattern | Severity |
+|---------|----------|
+| Non-ASCII lookalike characters in the name (homoglyph attack) | `DANGER` |
+| Name close to a popular package (similar spelling, or suffixes such as `-dev`, `-fix`, `2`) **and** the package is new or barely downloaded | `DANGER` |
+| Name close to a popular package, otherwise | `WARNING` |
+| Name close to a popular package, but the package itself is well established (e.g. `boto3`) | Not reported |
 
-Shows which package manager Sentro would use automatically.
+### Dependency confusion — `dependency_confusion`
 
-```bash
-$ sentro detect-installer
-Detected installer: uv
-```
+| Pattern | Severity |
+|---------|----------|
+| Package does not exist on PyPI | `DANGER` |
+| Package name shadows a standard-library module | `DANGER` — `WARNING` for long-established backports such as `dataclasses` |
+
+A network failure is reported as a scan **error** (exit code `2`), never as "not found on PyPI".
+
+### Metadata — `metadata`
+
+Metadata describes how much a package has been used, not whether it is malicious, so it never produces `DANGER` on its own.
+
+| Pattern | Severity |
+|---------|----------|
+| First published less than 7 days ago | `WARNING` |
+| First published less than 30 days ago | `WARNING` |
+| Fewer than 100 downloads last month | `WARNING` for packages younger than 90 days, `INFO` otherwise |
+| A single release, package younger than 180 days | `WARNING` |
+| No author, maintainer, project URL or description | `WARNING` |
+
+### Integrity
+
+Every downloaded file is checked against the SHA-256 digest published by PyPI. A mismatch is reported as `DANGER`.
 
 ---
 
 ## Configuration
 
-Sentro merges configuration from multiple sources (lowest to highest priority):
+Settings are merged from the following sources, from lowest to highest priority:
 
 1. Built-in defaults
 2. `~/.config/sentro/config.toml`
-3. `pyproject.toml` → `[tool.sentro]`
-4. `.sentro.toml` in the current directory
-5. Explicit `--config` path
+3. `[tool.sentro]` in `pyproject.toml` (current directory)
+4. `.sentro.toml` (current directory)
+5. The file given with `--config`
 6. `SENTRO_*` environment variables
-7. CLI flags
+7. Command-line options
 
-### Example `.sentro.toml`
+**Example `.sentro.toml`**
 
 ```toml
 [sentro]
 strict = false
-verbose = false
 output_format = "text"
-whitelist_packages = ["my-internal-lib", "another-private-pkg"]
-scanners_disabled = ["metadata"]
-pypi_timeout = 15
-prefer_wheel = true
+whitelist_packages = ["my-internal-lib"]   # not scanned at all
+scanners_disabled = ["metadata"]           # or: scanners_enabled = [...]
+pypi_timeout = 15                          # seconds
+prefer_wheel = true                        # scan the wheel rather than the sdist
 
 [sentro.thresholds]
 warning = 30
 danger = 70
 ```
 
-### Environment Variables
+Available scanners: `malicious_code`, `obfuscation`, `setup_hooks`, `typosquatting`, `dependency_confusion`, `metadata`.
+
+**Environment variables**
 
 | Variable | Effect |
 |----------|--------|
 | `SENTRO_STRICT=1` | Enable strict mode |
 | `SENTRO_VERBOSE=1` | Enable verbose output |
-| `SENTRO_OUTPUT_FORMAT=json` | Set output format |
-| `SENTRO_DANGER_THRESHOLD=70` | Override danger threshold |
-| `SENTRO_WARNING_THRESHOLD=30` | Override warning threshold |
-| `SENTRO_WHITELIST=pkg1,pkg2` | Comma-separated whitelist |
+| `SENTRO_OUTPUT_FORMAT=json` | Set the output format |
+| `SENTRO_WARNING_THRESHOLD=30` | Score from which a package is `WARNING` |
+| `SENTRO_DANGER_THRESHOLD=70` | Score from which a package is `DANGER` |
+| `SENTRO_WHITELIST=pkg1,pkg2` | Packages to skip |
+| `SENTRO_INSTALLER=uv` | Installer used by `sentro install` |
 
 ---
 
-## What Sentro Detects
+## CI integration
 
-Sentro runs multiple specialized scanners against every package. Findings are aggregated into a single **risk score (0–100)**.
-
-### 1. Malicious Code (`malicious_code`)
-
-Detects dynamic code execution, shell invocations, network anomalies, and real-world malware patterns.
-
-| Pattern | Severity | Notes |
-|---------|----------|-------|
-| `eval()` / `exec()` at **module level** | `DANGER` | Runs unconditionally on import. |
-| `eval(base64.b64decode(...))` / `exec(zlib.decompress(...))` | `DANGER` | Classic obfuscation chain. |
-| `os.system(...)` | `DANGER` or `INFO` | Downgraded to `INFO` in CLI / viewer / launcher contexts. |
-| `subprocess(..., shell=True)` | `DANGER` or `WARNING` | Downgraded for known-safe commands (`git log`, `xdg-open`, `clear`, etc.). |
-| `socket.connect(("1.2.3.4", port))` | `DANGER` | Hardcoded IPs are strong C2 indicators. |
-| `socket.connect(("8.8.8.8", port))` | `INFO` (score 0) | Recognized as the common local-IP detection trick. |
-| `requests.get("https://pastebin.com/...")` | `WARNING` | Pastebin, Discord webhooks, Telegram, raw GitHub, and similar staging services. |
-| `open("~/.bashrc", "a")` | `DANGER` | Writing to sensitive files (persistence / credential theft). |
-| `ctypes.CDLL("./payload.so")` | `WARNING` | Loading native libraries — common payload hiding technique. |
-| `getattr(__builtins__, "eval")` | `DANGER` | Reflection evasion used to bypass simple static analysis. |
-| `pip.main(["install", "evil"])` | `DANGER` | Programmatic pip installs (chain-loading malware). |
-| `subprocess.run([sys.executable, "-m", "pip", "install", ...])` | `DANGER` | Same as above, via subprocess. |
-| `importlib.import_module(variable)` | `WARNING` | Dynamic imports outside `try/except` blocks. Skipped for normal compatibility shims. |
-
-**Smart exclusions:**
-- `# nosec` comments suppress findings on that line (Bandit convention).
-- Name-shadowed builtins (e.g. `from mylib import eval`) are ignored.
-- `eval(compile(..., "exec"))` — the standard file-loading pattern — is scored as `INFO` (5) instead of double-flagged.
-- `compile()` inside a function by itself is skipped entirely.
-- `__import__()` at module level is `INFO` (0) because it is overwhelmingly used for lazy loading.
-
-### 2. Obfuscation (`obfuscation`)
-
-| Pattern | Severity |
-|---------|----------|
-| `exec(base64.b64decode(...))` chains | `DANGER` |
-| Large base64/hex string constants | `WARNING` |
-| High-entropy strings (>6.2 bits/char) | `WARNING` — only when other suspicious findings already exist in the same file |
-| `marshal.loads` chains | `DANGER` |
-
-Test files are skipped for encoded-constant checks (they legitimately contain fixtures and key material).
-
-### 3. Setup Hooks (`setup_hooks`)
-
-Analyzes `setup.py` for dangerous install-time behavior.
-
-| Pattern | Severity |
-|---------|----------|
-| `os.system()` / `exec()` / `eval()` at module scope in `setup.py` | `DANGER` |
-| `cmdclass` override | `WARNING` |
-| Dynamic `install_requires` | `WARNING` |
-
-### 4. Typosquatting (`typosquatting`)
-
-| Pattern | Severity |
-|---------|----------|
-| Non-ASCII / homoglyph characters in package name | `DANGER` |
-| Name very similar to a top PyPI package | `WARNING` |
-| Popular package + suspicious suffix (`-dev`, `-fix`, `2`, `3`) | `WARNING` |
-
-### 5. Dependency Confusion (`dependency_confusion`)
-
-| Pattern | Severity |
-|---------|----------|
-| Package shadows a Python stdlib module (`json`, `os`, `urllib`) | `DANGER` |
-| Package not found on PyPI | `DANGER` |
-
-### 6. Metadata (`metadata`)
-
-Uses PyPI API data to surface reputation signals.
-
-| Pattern | Severity |
-|---------|----------|
-| Published < 7 days ago | `DANGER` |
-| Published < 30 days ago | `WARNING` |
-| < 100 downloads last month | `WARNING` |
-| Only one release ever | `WARNING` |
-| No author, homepage, or description | `WARNING` |
-
----
-
-## Reputation-Aware Scoring
-
-Not every `eval()` call is malicious. Sentro uses **package reputation** to avoid false-positive `WARNING` / `DANGER` on established, heavily-downloaded libraries.
-
-If a package has **no DANGER findings**, its raw score is multiplied by a **reputation discount**:
-
-| Downloads last month | Age | Discount | Example effect |
-|----------------------|-----|----------|----------------|
-| > 50,000 | > 1 year | **0.25×** | `numpy`, `requests`, `pandas` |
-| > 10,000 | > 90 days | **0.5×** | `flask`, `django` |
-| > 1,000 | > 30 days | **0.75×** | Mid-size utilities |
-| ≤ 1,000 or ≤ 30 days | — | **1.0×** (no discount) | Brand-new / niche packages |
-
-**Important:** Discounts are **ignored** as soon as a single `DANGER`-severity finding exists (e.g. a decode-exec chain). Real malware always scores at full strength.
-
-In `--verbose` mode you can see the exact discount applied:
-
-```text
-Reputation discount  : 25%
-```
-
----
-
-## Output Formats
-
-### Text (default)
-
-Clean, colorized terminal output. Use `-v` for extra columns and a per-scanner summary table.
-
-```bash
-sentro install requests -v
-```
-
-### JSON
-
-Machine-readable output ideal for CI dashboards.
-
-```bash
-sentro install requests --output-format json -v
-```
-
-Verbose JSON adds:
-- `metadata` — `age_days`, `download_stats`, `reputation_discount`
-- `scanner_summary` — count of findings per scanner by severity
-
----
-
-## CI Integration
-
-Use `--strict` in CI pipelines to fail the build when malicious code is detected:
+Fail the build when a dependency scores `DANGER`:
 
 ```yaml
-# .github/workflows/security.yml
-- name: Scan dependencies with Sentro
-  run: sentro install -r requirements.txt --strict
+# .github/workflows/dependencies.yml
+name: Dependency scan
+on: [pull_request]
+
+jobs:
+  sentro:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install sentro
+      - run: sentro analyze -r requirements.txt
 ```
 
-If any package scores `DANGER`, Sentro exits with code `1` and blocks installation.
-
-For machine-readable CI logs, combine with JSON:
-
-```yaml
-- run: sentro install -r requirements.txt --strict --output-format json -v
-```
+- Add `--strict` to fail on `WARNING` as well.
+- Add `--output-format json > sentro-report.json` to keep a machine-readable report as a build artifact.
+- To scan and install in one step: `sentro install -r requirements.txt --strict`.
 
 ---
 
-## Troubleshooting False Positives
+## Handling false positives
 
-Sentro is designed to minimize false positives through contextual heuristics, but if you encounter one:
+1. Run the scan again with `--verbose` to see which scanner and rule produced the finding, with file and line.
+2. If you have reviewed a package and trust it, add it to `whitelist_packages`.
+3. If a scanner does not suit your environment, disable it with `scanners_disabled`.
+4. In code you maintain, a `# nosec` comment on a line suppresses findings for that line.
 
-1. **Check `--verbose`** to see exactly which scanner and rule triggered.
-2. **Add `# nosec`** to the line in your own code if the finding is intentional (Bandit convention).
-3. **Whitelist internal packages** in `.sentro.toml`:
-   ```toml
-   whitelist_packages = ["my-private-lib"]
-   ```
-4. **Disable a specific scanner** if it is noisy for your use case:
-   ```toml
-   scanners_disabled = ["metadata"]
-   ```
-
-If a top PyPI package is still falsely flagged as `DANGER`, please [open an issue](https://github.com/solvyx-dev/sentro/issues) — it is treated as a high-priority bug.
+If a widely used package is reported as `DANGER` without a real reason, please [open an issue](https://github.com/solvyx-dev/sentro/issues) with the package name, the version and the output of `sentro analyze <package> -v`.
 
 ---
 
-## Changelog Highlights
+## Limitations
 
-### Accuracy & False-Positive Reduction
-- **Name-shadowing detection** — locally imported `eval` / `exec` names are no longer confused with builtins.
-- **Compile-exec deduplication** — `exec(compile(..., "exec"))` is recognized as the standard file-loading pattern.
-- **Per-file finding caps** — repeated identical patterns in large packages (e.g. `numpy` f2py) are collapsed into a summary note.
-- **Safe-command regex** — `git log`, `xdg-open`, `clear`, `make`, `--version` in `subprocess(shell=True)` are downgraded.
-- **Safe-public-IP detection** — `8.8.8.8`, `1.1.1.1`, etc. used for local-IP discovery are scored as `INFO` (0).
-- **`# nosec` support** — suppresses findings on manually reviewed lines.
-
-### New Real-World Attack Detections
-- Sensitive file writes (`~/.bashrc`, `~/.ssh/authorized_keys`, cron dirs, Windows startup)
-- Programmatic pip installations (`pip.main`, `subprocess pip install`)
-- `ctypes` native library loading
-- `getattr(__builtins__, "eval")` reflection evasion
-- Dynamic `importlib.import_module` (outside `try/except`)
-- Hardcoded requests to suspicious staging URLs (Pastebin, Discord, Telegram, raw GitHub)
-
-### Reporting & UX
-- **`--verbose` / `-v`** flag for detailed findings, progress messages, scanner summaries, and metadata.
-- **Enhanced text report** with age, downloads, reputation discount, and per-scanner breakdown.
-- **Enhanced JSON report** with `metadata` and `scanner_summary` in verbose mode.
-- **Progress indicators** during multi-package scans.
+- **Direct dependencies only.** Sentro scans the dependencies you declare, not their transitive dependencies. Pin your full dependency tree (e.g. `pip freeze` or `uv export`) and scan that file for complete coverage.
+- **Static analysis.** Code is never executed. Heavily obfuscated or encrypted payloads, or code downloaded only at run time, may go undetected.
+- **PyPI only.** Packages from private indexes, VCS URLs or local paths are not scanned. For internal packages, use `whitelist_packages` so that they are not reported as missing from PyPI.
+- **One distribution per release.** Sentro scans one file per release (by default a pure-Python wheel when available). Platform-specific wheels may contain different code.
 
 ---
 
-**License:** MIT — built and maintained by [Solvyx.dev](https://solvyx.dev)
+## Changelog
+
+### 0.2.0
+
+**New**
+- `sentro analyze`: scans packages, requirements files and `pyproject.toml` without installing. With no arguments it scans the project in the current directory.
+- Version specifiers are resolved to the release pip would install.
+- Parallel scanning (`--jobs`), a summary for multi-package scans, and a single JSON document for batch output.
+
+**Detection**
+- Context-aware severity: what is executed and when it runs determine the severity.
+- New detections: two-step decode-and-execute, execution of downloaded code, `curl | sh`, reverse shells, encoded PowerShell, reconnaissance at install time, exfiltration to webhooks on import, typosquats combined with a brand-new package.
+- Far fewer false positives on popular packages: ctypes, `importlib`, `shell=True` inside functions, unparseable files, embedded data and established lookalike names no longer raise the score.
+
+**Fixes**
+- A `DANGER` finding now always produces a `DANGER` verdict.
+- Network errors are reported as scan errors instead of "package not found on PyPI".
+- Pinned versions keep their reputation (age and release history).
+- Installer options such as `--upgrade` are no longer treated as package names.
+- Python warnings raised while parsing scanned code no longer appear in the output.
+
+**Behaviour changes in `sentro install`**
+- Packages scored `DANGER` require confirmation; non-interactive runs are blocked unless `--yes` is given.
+- `--strict` also blocks on `WARNING` and on packages that could not be scanned.
+- `--no-install` is deprecated in favour of `sentro analyze`.
+
+### 0.1.x
+
+Initial releases: scanning with `sentro install`, reputation-aware scoring, `--verbose` output, JSON reports, `# nosec` support.
+
+---
+
+## License
+
+MIT © [Solvyx.dev](https://solvyx.dev)

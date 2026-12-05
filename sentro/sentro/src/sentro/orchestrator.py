@@ -3,80 +3,47 @@
 from __future__ import annotations
 
 import tempfile
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 from .config import Config
 from .installer import InstallerType, detect_installer, run_installer
-from .models import PackageFiles, RiskLevel, ScanReport
-from .pypi.client import PackageNotFoundError, PyPIClient
-from .pypi.downloader import PackageDownloader
+from .models import Finding, PackageFiles, ScanReport, Severity
+from .pypi.client import (
+    PackageNotFoundError,
+    PyPIClient,
+    PyPIError,
+    resolve_version,
+)
+from .pypi.downloader import HashMismatchError, PackageDownloader
 from .extraction.extractor import extract_package
+from .reputation import compute_reputation, package_age_days
 from .scanners.base import BaseScanner, get_all_scanners
+
+
+class ScanError(Exception):
+    """A package could not be scanned (PyPI unreachable, no matching version, ...)."""
 
 
 class ScannerPipeline:
     def __init__(self, scanners: list[BaseScanner]) -> None:
         self.scanners = scanners
 
-    def run(self, package: PackageFiles, config: Config) -> list:
-        findings = []
+    def run(self, package: PackageFiles, config: Config) -> list[Finding]:
+        findings: list[Finding] = []
         for scanner in self.scanners:
             if scanner.is_enabled(config):
                 findings.extend(scanner.scan(package))
         return findings
 
 
+# Kept for backwards compatibility with code importing these helpers.
 def _compute_package_age_days(pypi_data: dict) -> int | None:
-    releases = pypi_data.get("releases", {})
-    upload_times: list[datetime] = []
-    for version_files in releases.values():
-        for file_info in version_files:
-            upload_time_str = file_info.get("upload_time_iso_8601") or file_info.get("upload_time")
-            if upload_time_str:
-                try:
-                    ts = upload_time_str.replace("Z", "+00:00")
-                    dt = datetime.fromisoformat(ts)
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    upload_times.append(dt)
-                except ValueError:
-                    pass
-    if not upload_times:
-        return None
-    oldest = min(upload_times)
-    now = datetime.now(tz=timezone.utc)
-    return (now - oldest).days
+    return package_age_days(pypi_data)
 
 
 def _compute_trust_factor(pypi_data: dict, download_stats: dict) -> float:
-    """Return a trust factor for well-established packages.
-
-    New / low-download packages get no trust reduction (1.0).
-    Established packages get a lower factor so that minor code-pattern
-    warnings (e.g. a few eval() calls) do not trigger false-positive WARNING.
-    Real DANGER findings bypass the trust factor in ScanReport.risk_score.
-    """
-    age_days = _compute_package_age_days(pypi_data)
-    last_month = download_stats.get("last_month") if download_stats else None
-    if last_month is None:
-        last_month = 0
-
-    if age_days is None:
-        return 1.0
-
-    # Very established packages: strong trust reduction
-    if last_month > 50_000 and age_days > 365:
-        return 0.25
-    # Established packages: moderate trust reduction
-    if last_month > 10_000 and age_days > 90:
-        return 0.5
-    # Moderately established: mild trust reduction
-    if last_month > 1_000 and age_days > 30:
-        return 0.75
-
-    return 1.0
+    return compute_reputation(pypi_data, download_stats).trust_factor
 
 
 class ScanOrchestrator:
@@ -95,96 +62,135 @@ class ScanOrchestrator:
         self,
         name: str,
         version: Optional[str] = None,
+        specifier: Optional[str] = None,
     ) -> ScanReport:
-        # 1. Whitelist check
-        normalized = name.lower().replace("-", "_")
-        if normalized in {p.lower().replace("-", "_") for p in self.config.whitelist_packages}:
+        """Scan one package.
+
+        ``version`` pins an exact version; otherwise ``specifier`` (e.g.
+        ``">=2.28,<3"``) is resolved against PyPI the way pip would, and with
+        neither the latest release is scanned.
+
+        Raises ScanError when the package cannot be assessed (PyPI unreachable,
+        no release matches). A package that does not exist on PyPI is *not* an
+        error: it is reported as a DANGER finding (dependency confusion).
+        """
+        requested = name + (f"=={version}" if version else (specifier or ""))
+
+        # 1. Whitelist
+        normalized = _canon(name)
+        if normalized in {_canon(p) for p in self.config.whitelist_packages}:
             return ScanReport(
                 package_name=name,
                 package_version=version or "any",
                 pypi_verified=True,
-                findings=[],
+                findings=[Finding(
+                    scanner="config", severity=Severity.INFO, title="Package is whitelisted",
+                    detail="Listed in whitelist_packages; scanning was skipped.", score=0,
+                )],
+                requested=requested,
             )
 
-        # 2. PyPI metadata
-        pypi_metadata: dict = {}
-        pypi_verified = False
+        # 2. Project metadata (all releases: needed for age / reputation)
         try:
-            pypi_metadata = self._pypi.get_package_metadata(name, version)
-            pypi_verified = True
+            project = self._pypi.get_project(name)
         except PackageNotFoundError:
-            pass
-        except Exception:
-            pass
+            return self._report_missing(name, version or "unknown", requested)
+        except PyPIError as exc:
+            raise ScanError(str(exc)) from exc
 
-        # 3. Download stats (non-blocking)
-        download_stats: dict = {}
-        if pypi_verified:
-            try:
-                download_stats = self._pypi.get_download_stats(name)
-            except Exception:
-                pass
-
-        # 4. Resolve download URLs
+        # 3. Resolve the version that would actually be installed
         try:
-            urls = self._pypi.resolve_download_urls(
-                name, version, prefer_wheel=self.config.prefer_wheel
-            )
-        except Exception:
-            urls = []
+            resolved = version or resolve_version(project, specifier)
+            latest = (project.get("info") or {}).get("version")
+            release = project if resolved == latest else self._pypi.get_release(name, resolved)
+        except PyPIError as exc:
+            raise ScanError(str(exc)) from exc
 
-        # 5 & 6. Download + extract
+        pypi_metadata = dict(project)
+        pypi_metadata["info"] = release.get("info") or project.get("info") or {}
+        pypi_metadata["urls"] = release.get("urls") or []
+
+        download_stats: dict = {}
+        try:
+            download_stats = self._pypi.get_download_stats(name)
+        except Exception:
+            pass
+
+        canonical_name = pypi_metadata["info"].get("name") or name
+        extra_findings: list[Finding] = []
+
         with tempfile.TemporaryDirectory(prefix="sentro-") as tmpdir:
             tmp_path = Path(tmpdir)
             package_files: Optional[PackageFiles] = None
-
-            if urls:
-                file_info = urls[0]
-                url = file_info.get("url", "")
-                sha256 = file_info.get("digests", {}).get("sha256", "")
-                filename = file_info.get("filename", "package.whl")
-
+            failures: list[Finding] = []
+            urls = self._pypi.resolve_download_urls(
+                name, resolved, prefer_wheel=self.config.prefer_wheel, metadata=pypi_metadata
+            )
+            if not urls:
+                extra_findings.append(_note(
+                    "No downloadable files for this release",
+                    "PyPI lists no wheel or sdist for this version, so only metadata checks ran.",
+                ))
+            for file_info in urls[:2]:  # fall back to the next distribution if one fails
                 try:
-                    downloader = PackageDownloader(tmp_dir=tmp_path / "download", timeout=self.config.pypi_timeout)
-                    (tmp_path / "download").mkdir(parents=True, exist_ok=True)
-                    archive_path = downloader.download(url, sha256, filename)
-                    extract_dir = tmp_path / "extracted"
-                    package_files = extract_package(archive_path, extract_dir)
-                except Exception:
-                    package_files = None
+                    download_dir = tmp_path / "download"
+                    download_dir.mkdir(parents=True, exist_ok=True)
+                    downloader = PackageDownloader(tmp_dir=download_dir, timeout=max(30, self.config.pypi_timeout))
+                    archive = downloader.download(
+                        file_info.get("url", ""),
+                        file_info.get("digests", {}).get("sha256", ""),
+                        file_info.get("filename", "package.whl"),
+                    )
+                    package_files = extract_package(archive, tmp_path / "extracted")
+                    break
+                except HashMismatchError as exc:
+                    extra_findings.append(Finding(
+                        scanner="integrity", severity=Severity.DANGER,
+                        title="Downloaded file does not match the PyPI checksum",
+                        detail=str(exc) + "\nThe file may have been tampered with in transit.",
+                        score=80,
+                    ))
+                    break
+                except Exception as exc:
+                    failures.append(_note(
+                        f"Could not analyse {file_info.get('filename', 'distribution')}",
+                        f"{exc.__class__.__name__}: {exc}",
+                    ))
 
             if package_files is None:
-                # Create minimal PackageFiles for metadata-only scanning
-                pkg_version = version or (pypi_metadata.get("info", {}).get("version") or "unknown")
+                extra_findings.extend(failures)
                 package_files = PackageFiles(
-                    name=name,
-                    version=pkg_version,
-                    source_dir=tmp_path,
-                    python_files=[],
+                    name=canonical_name, version=resolved, source_dir=tmp_path, python_files=[],
                 )
-
-            # 7. Attach metadata
+            # Scanners must see the PyPI name, not the archive's normalised one.
+            package_files.name = canonical_name
+            package_files.version = resolved
             package_files.pypi_metadata = pypi_metadata
             package_files.download_stats = download_stats
 
-            # 8. Run scanner pipeline
-            findings = self._pipeline.run(package_files, self.config)
+            findings = self._pipeline.run(package_files, self.config) + extra_findings
 
-        pkg_version = package_files.version
-        if not pkg_version or pkg_version == "unknown":
-            pkg_version = pypi_metadata.get("info", {}).get("version") or version or "unknown"
+        rep = compute_reputation(pypi_metadata, download_stats)
+        return ScanReport(
+            package_name=canonical_name,
+            package_version=resolved,
+            pypi_verified=True,
+            findings=findings,
+            trust_factor=rep.trust_factor,
+            age_days=rep.age_days,
+            download_stats=download_stats,
+            requested=requested,
+        )
 
-        trust_factor = _compute_trust_factor(pypi_metadata, download_stats)
-        age_days = _compute_package_age_days(pypi_metadata)
-
+    def _report_missing(self, name: str, version: str, requested: str) -> ScanReport:
+        package_files = PackageFiles(name=name, version=version, source_dir=Path("."), python_files=[])
+        findings = self._pipeline.run(package_files, self.config)
         return ScanReport(
             package_name=name,
-            package_version=pkg_version,
-            pypi_verified=pypi_verified,
+            package_version=version,
+            pypi_verified=False,
             findings=findings,
-            trust_factor=trust_factor,
-            age_days=age_days,
-            download_stats=download_stats,
+            requested=requested,
         )
 
     def install_packages(
@@ -196,3 +202,12 @@ class ScanOrchestrator:
         if installer is None:
             installer = detect_installer()
         return run_installer(installer, packages, extra_pip_args)
+
+
+def _canon(name: str) -> str:
+    import re
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _note(title: str, detail: str) -> Finding:
+    return Finding(scanner="sentro", severity=Severity.INFO, title=title, detail=detail, score=0)

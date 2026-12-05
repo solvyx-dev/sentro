@@ -14,9 +14,10 @@ def render_report(
     report: ScanReport,
     config: Config,
     console: Console | None = None,
+    compact: bool = False,
 ) -> None:
     if config.output_format == "json":
         import click
         click.echo(render_json_report(report, config.thresholds, verbose=config.verbose))
     else:
-        render_text_report(report, config.thresholds, console=console, verbose=config.verbose)
+        render_text_report(report, config.thresholds, console=console, verbose=config.verbose, compact=compact)
