@@ -25,6 +25,7 @@ dependencies = [
     "click>=8.1",
     "rich>=13.0",
     "packaging>=24.0",
+    "pytest>=9.0.3",
 ]
 
 [project.urls]
@@ -48,6 +49,7 @@ sentro = "sentro.cli:cli"
 packages = ["src/sentro"]
 
 [tool.pytest.ini_options]
+pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "--tb=short -v"
 markers = [

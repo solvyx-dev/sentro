@@ -432,11 +432,12 @@ wheels = [
 
 [[package]]
 name = "sentro"
-version = "0.2.0"
+version = "0.2.2"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
     { name = "packaging" },
+    { name = "pytest" },
     { name = "rich" },
 ]
 
@@ -452,6 +453,7 @@ dev = [
 requires-dist = [
     { name = "click", specifier = ">=8.1" },
     { name = "packaging", specifier = ">=24.0" },
+    { name = "pytest", specifier = ">=9.0.3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
     { name = "pytest-mock", marker = "extra == 'dev'", specifier = ">=3.0" },
